@@ -77,6 +77,7 @@ final class GameScene: SKScene {
     private lazy var feedback = ExactlyOneFeedbackEngine(preferences: feedbackPreferences)
 
     private let progressStore = ExactlyOneProgressStore()
+    private var hasReportedSaveRecovery = false
     private lazy var progress = capturePreset == nil
         ? progressStore.load(levels: levels)
         : ExactlyOneSaveState.fresh(levels: levels)
@@ -97,7 +98,8 @@ final class GameScene: SKScene {
     private var replayRecorder: ExactlyOneReplayRecorder?
     private var lastCompletedReplay: ExactlyOneReplay?
 
-    private let analyticsClient = ExactlyOneDebugAnalyticsClient()
+    /// Set before the scene is presented; capture runs keep the in-memory debug client so nothing is sent.
+    var analyticsClient: ExactlyOneAnalyticsClient = ExactlyOneDebugAnalyticsClient()
     private lazy var analytics = ExactlyOneAnalyticsTracker(client: analyticsClient)
     private var analyticsSessionStartedAt: TimeInterval?
     private var analyticsAttemptID = UUID()
@@ -151,6 +153,7 @@ final class GameScene: SKScene {
             } else {
                 renderScene()
             }
+            reportSaveRecoveryIfNeeded()
         }
         hasPresentedScene = true
     }
@@ -975,7 +978,7 @@ final class GameScene: SKScene {
         }
 
         if playMode == .daily {
-            let count = progress.streak.currentCount
+            let count = progress.streak.displayedCount(todayDayKey: todayDayKey)
             let streakCopy = count > 0
                 ? "Current streak: \(count). One missed day is forgiven."
                 : "Solve once today to start your streak."
@@ -1389,7 +1392,7 @@ final class GameScene: SKScene {
             let showsLevels = playMode == .progression
             let dailyTitle = playMode == .daily
                 ? "Back to levels"
-                : "Daily  ·  \(progress.streak.currentCount)"
+                : "Daily  ·  \(progress.streak.displayedCount(todayDayKey: todayDayKey))"
             let daily = makeButton(
                 title: dailyTitle,
                 name: NodeName.daily,
@@ -1832,6 +1835,14 @@ final class GameScene: SKScene {
         analytics.trackFirstOpenIfNeeded()
         analytics.track(.sessionStart, dedupeKey: "session_start")
         analyticsSessionStartedAt = uptime
+    }
+
+    /// A save that could not be read was backed up rather than lost; count how often that happens.
+    /// Reported once per scene: the tracker's dedupe keys reset with each analytics session.
+    private func reportSaveRecoveryIfNeeded() {
+        guard !hasReportedSaveRecovery, progressStore.lastRecovery != nil else { return }
+        hasReportedSaveRecovery = true
+        analytics.track(.saveRecovered, extra: ["store": "progress"])
     }
 
     private func beginGameCenterIfNeeded() {

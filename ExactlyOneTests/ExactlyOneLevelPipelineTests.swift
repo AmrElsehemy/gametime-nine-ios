@@ -1,4 +1,5 @@
 import Foundation
+import GameTimePersistence
 import Testing
 @testable import ExactlyOne
 
@@ -409,6 +410,60 @@ import Testing
     #expect(streak.longestCount == 3)
 }
 
+@Test func displayedStreakLapsesOnlyAfterTwoMissedDays() {
+    let streak = ExactlyOneStreakState(currentCount: 4, longestCount: 6, lastCompletedDayKey: "2026-09-10")
+
+    #expect(streak.displayedCount(todayDayKey: "2026-09-10") == 4, "Solved today")
+    #expect(streak.displayedCount(todayDayKey: "2026-09-11") == 4, "Today is still open")
+    #expect(streak.displayedCount(todayDayKey: "2026-09-12") == 4, "One missed day is forgiven")
+    #expect(streak.displayedCount(todayDayKey: "2026-09-13") == 0, "Two missed days end it")
+    #expect(ExactlyOneStreakState.empty.displayedCount(todayDayKey: "2026-09-13") == 0)
+}
+
+/// The streak rule before it moved to GameTimeKit, copied verbatim, so the shared one can be checked
+/// against it over randomised play.
+private func legacyStreak(dayKey: String, to streak: ExactlyOneStreakState) -> ExactlyOneStreakState {
+    guard let previous = streak.lastCompletedDayKey else {
+        return ExactlyOneStreakState(currentCount: 1, longestCount: max(1, streak.longestCount), lastCompletedDayKey: dayKey)
+    }
+    guard let gap = ExactlyOneUTCDate.dayDistance(from: previous, to: dayKey) else { return streak }
+    if gap <= 0 { return streak }
+    let nextCount: Int
+    switch gap {
+    case 1: nextCount = max(1, streak.currentCount) + 1
+    case 2: nextCount = max(1, streak.currentCount)
+    default: nextCount = 1
+    }
+    return ExactlyOneStreakState(
+        currentCount: nextCount,
+        longestCount: max(streak.longestCount, nextCount),
+        lastCompletedDayKey: dayKey
+    )
+}
+
+@Test func sharedStreakRuleMatchesThePreviousOne() {
+    var seed: UInt64 = 42
+    func next(_ bound: Int) -> Int {
+        seed = seed &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+        return Int((seed >> 33) % UInt64(bound))
+    }
+    let start = Date(timeIntervalSince1970: 1_788_220_800) // 2026-09-01T00:00:00Z
+    for _ in 0..<200 {
+        var legacy = ExactlyOneStreakState.empty
+        var shared = ExactlyOneStreakState.empty
+        var offset = 0
+        for _ in 0..<40 {
+            offset += next(5) - 1 // repeats, an earlier day, consecutive days and gaps of up to three
+            let key = ExactlyOneUTCDate.dayKey(for: start.addingTimeInterval(Double(offset) * 86_400))
+            legacy = legacyStreak(dayKey: key, to: legacy)
+            shared = ExactlyOneStreakPolicy.applyingCompletion(dayKey: key, to: shared)
+            #expect(shared == legacy)
+        }
+    }
+    let unreadable = ExactlyOneStreakState(currentCount: 3, longestCount: 3, lastCompletedDayKey: "garbled")
+    #expect(ExactlyOneStreakPolicy.applyingCompletion(dayKey: "2026-09-02", to: unreadable) == unreadable)
+}
+
 @Test func dailyCompletionIsIdempotentForStreakCredit() {
     let levels = PrototypeLevels.production
     let level = levels[5]
@@ -446,7 +501,11 @@ import Testing
     #expect(recovered.schemaVersion == ExactlyOneSaveState.currentSchemaVersion)
     #expect(recovered.currentLevelID == levels.first?.definition.id)
     #expect(recovered.unlockedLevelIDs == [levels[0].definition.id])
-    #expect(defaults.data(forKey: key) == nil)
+    // The unreadable bytes are kept (and backed up) rather than deleted, so they can still be recovered.
+    #expect(defaults.data(forKey: key) == Data("definitely not json".utf8))
+    let recovery = try #require(store.lastRecovery)
+    let backups = SaveStore<Data>(key: key, codec: SaveCodec(encode: { $0 }, decode: { $0 }), defaults: defaults) { Data() }
+    #expect(backups.backupData(for: recovery) == Data("definitely not json".utf8))
 }
 
 @Test func staleDailySessionIsDiscardedWithoutDestroyingProgressionSession() throws {
@@ -652,4 +711,71 @@ import Testing
     let sanitized = state.sanitized(levels: levels, todayDayKey: "2026-09-18")
 
     #expect(sanitized.progressionSession?.markers == level.initialMarkers.sorted())
+}
+
+// MARK: - Saves are backed up, never deleted
+
+@MainActor
+private func isolatedDefaults() -> (UserDefaults, String) {
+    let suite = "ExactlyOneProgressStoreTests.\(UUID().uuidString)"
+    return (UserDefaults(suiteName: suite)!, suite)
+}
+
+@MainActor
+@Test func unreadableSaveIsBackedUpInsteadOfDeleted() throws {
+    let (defaults, suite) = isolatedDefaults()
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let corrupted = Data("{\"schemaVersion\": 3, \"currentLevelID\": ".utf8)
+    defaults.set(corrupted, forKey: "exactlyone.progress.save.v2")
+
+    let store = ExactlyOneProgressStore(defaults: defaults)
+    let state = store.load(levels: [])
+    #expect(state == ExactlyOneSaveState.fresh(levels: []))
+    let recovery = try #require(store.lastRecovery)
+
+    // The previous store deleted the bytes here. They are kept, and survive the next save.
+    store.save(state)
+    let raw = SaveStore<Data>(key: "exactlyone.progress.save.v2", codec: SaveCodec(encode: { $0 }, decode: { $0 }), defaults: defaults) { Data() }
+    #expect(raw.backups() == [recovery])
+    #expect(raw.backupData(for: recovery) == corrupted)
+
+    _ = store.load(levels: [])
+    #expect(store.lastRecovery == nil, "A later successful load clears the recovery")
+}
+
+@MainActor
+@Test func saveFromANewerBuildIsBackedUpInsteadOfDeleted() throws {
+    let (defaults, suite) = isolatedDefaults()
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let newer = Data("{\"schemaVersion\": 99}".utf8)
+    defaults.set(newer, forKey: "exactlyone.progress.save.v2")
+
+    let store = ExactlyOneProgressStore(defaults: defaults)
+    _ = store.load(levels: [])
+    let recovery = try #require(store.lastRecovery)
+    #expect(recovery.reason.contains("unsupportedSchemaVersion(99)"))
+}
+
+@MainActor
+@Test func savedProgressRoundTripsAndResetKeepsBackups() throws {
+    let (defaults, suite) = isolatedDefaults()
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let store = ExactlyOneProgressStore(defaults: defaults)
+    var state = store.load(levels: [])
+    #expect(store.lastRecovery == nil)
+    state.streak = ExactlyOneStreakState(currentCount: 3, longestCount: 5, lastCompletedDayKey: "2026-11-20")
+    store.save(state)
+    #expect(ExactlyOneProgressStore(defaults: defaults).load(levels: []).streak == state.streak)
+
+    // An unreadable save is backed up; resetting progress afterwards keeps that backup.
+    defaults.set(Data("unreadable".utf8), forKey: "exactlyone.progress.save.v2")
+    let recovering = ExactlyOneProgressStore(defaults: defaults)
+    _ = recovering.load(levels: [])
+    let recovery = try #require(recovering.lastRecovery)
+
+    recovering.reset(levels: [])
+    #expect(ExactlyOneProgressStore(defaults: defaults).load(levels: []) == ExactlyOneSaveState.fresh(levels: []))
+    let raw = SaveStore<Data>(key: "exactlyone.progress.save.v2", codec: SaveCodec(encode: { $0 }, decode: { $0 }), defaults: defaults) { Data() }
+    #expect(raw.backups() == [recovery])
+    #expect(raw.backupData(for: recovery) == Data("unreadable".utf8))
 }
