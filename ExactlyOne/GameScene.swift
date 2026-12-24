@@ -24,6 +24,43 @@ enum ExactlyOneCapturePreset: String, CaseIterable, Sendable {
     }
 }
 
+/// Vertical layout of the board between the header and the footer. The header uses
+/// fixed insets while the board scales with the screen, so on short screens (iPhone SE)
+/// the header first moves up a little and then the board shrinks until both fit.
+struct ExactlyOneSceneLayout: Equatable {
+    static let platePadding: CGFloat = 10
+    static let modeRowOffset: CGFloat = 62
+    static let buttonHeight: CGFloat = 42
+    private static let maximumHeaderLift: CGFloat = 20
+    private static let buttonGap: CGFloat = 4
+
+    let headerLift: CGFloat
+    let focusHUDY: CGFloat
+    let boardSide: CGFloat
+    let boardCenterY: CGFloat
+    let footerY: CGFloat
+    let modeButtonWidth: CGFloat
+    let controlButtonWidth: CGFloat
+
+    init(size: CGSize) {
+        footerY = max(72, size.height * 0.115)
+        // Buttons are centered at fixed fractions of the width: 0.38 and 0.26 apart.
+        modeButtonWidth = min(140, size.width * 0.38 - Self.buttonGap)
+        controlButtonWidth = min(100, size.width * 0.26 - Self.buttonGap)
+
+        let preferredSide = min(size.width - 36, size.height * 0.54, 470)
+        let bottom = footerY + Self.modeRowOffset + Self.buttonHeight / 2 + 12
+        let top = size.height - 186
+        let shortfall = preferredSide + Self.platePadding - (top - bottom)
+        headerLift = min(Self.maximumHeaderLift, max(0, shortfall))
+        focusHUDY = size.height - 174 + headerLift
+
+        boardSide = max(0, min(preferredSide, top + headerLift - bottom - Self.platePadding))
+        let halfPlate = (boardSide + Self.platePadding) / 2
+        boardCenterY = max(bottom + halfPlate, min(size.height * 0.53, top + headerLift - halfPlate))
+    }
+}
+
 @MainActor
 final class GameScene: SKScene {
     private enum NodeName {
@@ -855,6 +892,8 @@ final class GameScene: SKScene {
         renderScene()
     }
 
+    private var layout: ExactlyOneSceneLayout { ExactlyOneSceneLayout(size: size) }
+
     private func renderScene() {
         guard let state = boardState else { return }
 
@@ -864,11 +903,8 @@ final class GameScene: SKScene {
 
         addHeader()
 
-        let boardSide = min(size.width - 36, size.height * 0.54, 470)
-        let boardCenter = CGPoint(
-            x: size.width / 2,
-            y: size.height * 0.53
-        )
+        let boardSide = layout.boardSide
+        let boardCenter = CGPoint(x: size.width / 2, y: layout.boardCenterY)
         let board = makeBoard(
             side: boardSide,
             state: state
@@ -910,7 +946,7 @@ final class GameScene: SKScene {
             "\(String(repeating: "★", count: focus.stars))\(String(repeating: "☆", count: 3 - focus.stars))  ·  \(focus.elapsedMilliseconds / 1_000)s"
         label.fontSize = min(18, size.width * 0.045)
         label.fontColor = inkColor
-        label.position = CGPoint(x: size.width / 2, y: size.height - 174)
+        label.position = CGPoint(x: size.width / 2, y: layout.focusHUDY)
         label.isAccessibilityElement = true
         label.accessibilityLabel = label.text
         addChild(label)
@@ -947,7 +983,7 @@ final class GameScene: SKScene {
         eyebrow.fontSize = 12
         eyebrow.fontColor = inkColor.withAlphaComponent(0.46)
         eyebrow.horizontalAlignmentMode = .center
-        eyebrow.position = CGPoint(x: size.width / 2, y: size.height - 78)
+        eyebrow.position = CGPoint(x: size.width / 2, y: size.height - 78 + layout.headerLift)
         addChild(eyebrow)
 
         let copy = headerCopy
@@ -957,7 +993,7 @@ final class GameScene: SKScene {
         title.fontSize = min(21, size.width * 0.052)
         title.fontColor = inkColor
         title.horizontalAlignmentMode = .center
-        title.position = CGPoint(x: size.width / 2, y: size.height - 112)
+        title.position = CGPoint(x: size.width / 2, y: size.height - 112 + layout.headerLift)
         addChild(title)
 
         let activeNotice = notice.flatMap { uptime < $0.until ? $0.text : nil }
@@ -967,7 +1003,7 @@ final class GameScene: SKScene {
         subtitle.fontSize = 13
         subtitle.fontColor = activeNotice == nil ? inkColor.withAlphaComponent(0.58) : hintColor
         subtitle.horizontalAlignmentMode = .center
-        subtitle.position = CGPoint(x: size.width / 2, y: size.height - 140)
+        subtitle.position = CGPoint(x: size.width / 2, y: size.height - 140 + layout.headerLift)
         addChild(subtitle)
     }
 
@@ -1386,7 +1422,8 @@ final class GameScene: SKScene {
     private func addFooter() {
         guard !isLevelComplete else { return }
 
-        let footerY = max(72, size.height * 0.115)
+        let layout = self.layout
+        let footerY = layout.footerY
 
         if !tutorialSession.isActive || playMode == .daily {
             let showsLevels = playMode == .progression
@@ -1396,11 +1433,11 @@ final class GameScene: SKScene {
             let daily = makeButton(
                 title: dailyTitle,
                 name: NodeName.daily,
-                width: showsLevels ? 140 : 150
+                width: showsLevels ? layout.modeButtonWidth : 150
             )
             daily.position = CGPoint(
                 x: showsLevels ? size.width * 0.31 : size.width / 2,
-                y: footerY + 62
+                y: footerY + ExactlyOneSceneLayout.modeRowOffset
             )
             addChild(daily)
 
@@ -1409,9 +1446,9 @@ final class GameScene: SKScene {
                 let levelsButton = makeButton(
                     title: stars > 0 ? "Levels  ·  \(stars)★" : "Levels",
                     name: NodeName.levels,
-                    width: 140
+                    width: layout.modeButtonWidth
                 )
-                levelsButton.position = CGPoint(x: size.width * 0.69, y: footerY + 62)
+                levelsButton.position = CGPoint(x: size.width * 0.69, y: footerY + ExactlyOneSceneLayout.modeRowOffset)
                 addChild(levelsButton)
             }
         }
@@ -1426,7 +1463,7 @@ final class GameScene: SKScene {
             let button = makeButton(
                 title: control.0,
                 name: control.1,
-                width: 100
+                width: layout.controlButtonWidth
             )
             button.position = CGPoint(x: size.width * control.2, y: footerY)
             if control.1 == NodeName.undo && !moveHistory.canUndo {
